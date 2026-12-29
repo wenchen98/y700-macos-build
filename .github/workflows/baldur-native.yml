@@ -39,6 +39,24 @@ jobs:
           test -f "$sdk/System/Library/PrivateFrameworks/IOGPU.framework/IOGPU.tbd"
           python3 -c 'import tomllib'
           df -h "$base"
+      - name: Verify glslang 16.7.0 for Mesa configuration
+        run: |
+          set -euo pipefail
+          cd "$BASE"
+          # The compiler-only path still configures Mesa's freedreno Vulkan driver.
+          archive=glslang-16.7.0-macos-universal-release.tar.gz
+          sha=acda3719606175cb4617ef6b510ddf5048d46b9106c7c4482c377b176cb43972
+          curl -fsSL --proto '=https' --retry 3 -o "$archive" \
+            "https://github.com/KhronosGroup/glslang/releases/download/16.7.0/$archive"
+          printf '%s  %s\n' "$sha" "$archive" | shasum -a 256 -c -
+          tar -xzf "$archive" bin/glslang
+          xcrun lipo bin/glslang -verify_arch arm64
+          ln -s glslang bin/glslangValidator
+          bin/glslangValidator --version | grep -E '^Glslang Version: [0-9]+:16\.7\.0$'
+          printf '%s\n' '#version 450' 'layout(local_size_x=1) in;' 'void main() {}' > tmp/probe.comp
+          bin/glslangValidator -V tmp/probe.comp -o tmp/probe.spv
+          test -s tmp/probe.spv
+          echo "$BASE/bin" >> "$GITHUB_PATH"
       - name: Fetch pinned public sources and verify the four board inputs
         run: |
           set -euo pipefail
@@ -99,7 +117,6 @@ jobs:
           fi
           command -v ninja >/dev/null || "$venv/python" -m pip install -q ninja==1.13.0
           echo "$venv" >> "$GITHUB_PATH"
-          echo "$BASE/bin" >> "$GITHUB_PATH"
           export PATH="$BASE/bin:$venv:$PATH"
           bison --version
           ninja --version
@@ -127,6 +144,7 @@ jobs:
         run: |
           set -euo pipefail
           cd "$BASE"
+          test "$(command -v glslangValidator)" = "$BASE/bin/glslangValidator"
           python3 -u device/scripts/build-baldur-native-metal.py --tree core \
             --native core/drivers/NativeMetal --patch-dir patches --out result
       - name: Verify the signatures, architecture and packaged executable
@@ -146,7 +164,9 @@ jobs:
           check = runpy.run_path('device/scripts/build-baldur-native-metal.py')
           root = Path('result')
           info = json.loads((root / 'bundle-receipt.json').read_text())
+          pins = json.loads(Path('core/scripts/data/adreno-compiler-inputs.json').read_text())
           if (info['driver_rev'] != check['NATIVE'] or info['target'] != 'macos27'
+                  or info['mesa_compiler_commit'] != pins['mesa']['commit'] or info['page_size'] != 4096
                   or info['build_mode'] != 'release' or info['turnip_runtime'] or info['m2v_runtime']):
               raise SystemExit('Unexpected plugin build')
           files = check['addon'](root / 'gpu-only.addon')
