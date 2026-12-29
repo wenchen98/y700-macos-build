@@ -27,7 +27,7 @@ jobs:
           xcrun --sdk iphoneos --show-sdk-version
           python3 -c 'import tomllib'
           printf 'int test(void) { return 0; }\n' | xcrun --sdk macosx clang -target arm64e-apple-macos27.0 -x c -c - -o "$RUNNER_TEMP/probe.o"
-          xcrun lipo -verify_arch arm64e "$RUNNER_TEMP/probe.o"
+          xcrun lipo "$RUNNER_TEMP/probe.o" -verify_arch arm64e
       - name: Verify public commits and board configuration
         shell: bash
         run: |
