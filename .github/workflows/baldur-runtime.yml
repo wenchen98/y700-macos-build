@@ -1,0 +1,294 @@
+name: Y700 A840 NativeMetal runtime components
+"on":
+  workflow_dispatch:
+permissions: {}
+jobs:
+  native:
+    if: github.repository == 'wenchen98/y700-macos-build' && github.event.repository.private == false && github.ref == 'refs/heads/main'
+    runs-on: macos-26
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      GIT_TERMINAL_PROMPT: "0"
+      PYTHONDONTWRITEBYTECODE: "1"
+      PIP_DISABLE_PIP_VERSION_CHECK: "1"
+      RUSTFLAGS: "-C llvm-args=-enable-machine-outliner=never"
+      UNIXNU_RUST_TOOLCHAIN: "1.98.0"
+      COPYFILE_DISABLE: "1"
+    steps:
+      - name: Check Apple tools and isolate build files
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          base=$(mktemp -d "$RUNNER_TEMP/baldur.XXXXXXXX")
+          mkdir -p "$base"/{tmp,bin,patches}
+          {
+            echo "BASE=$base"
+            echo "TMPDIR=$base/tmp"
+            echo "XDG_CACHE_HOME=$base/cache"
+            echo "PIP_CACHE_DIR=$base/pip"
+            echo "CLANG_MODULE_CACHE_PATH=$base/modules"
+            echo "CARGO_HOME=$base/cargo"
+            echo "RUSTUP_HOME=$base/rustup"
+          } >> "$GITHUB_ENV"
+          xcodebuild -version
+          xcrun --sdk macosx --show-sdk-version
+          sdk=$(xcrun --sdk macosx --show-sdk-path)
+          test -f "$sdk/System/Library/PrivateFrameworks/IOGPU.framework/IOGPU.tbd"
+          python3 -c 'import tomllib'
+          df -h "$base"
+      - name: Verify glslang 16.7.0 for Mesa configuration
+        run: |
+          set -euo pipefail
+          cd "$BASE"
+          # The compiler-only path still configures Mesa's freedreno Vulkan driver.
+          archive=glslang-16.7.0-macos-universal-release.tar.gz
+          sha=acda3719606175cb4617ef6b510ddf5048d46b9106c7c4482c377b176cb43972
+          curl -fsSL --proto '=https' --retry 3 -o "$archive" \
+            "https://github.com/KhronosGroup/glslang/releases/download/16.7.0/$archive"
+          printf '%s  %s\n' "$sha" "$archive" | shasum -a 256 -c -
+          tar -xzf "$archive" bin/glslang
+          xcrun lipo bin/glslang -verify_arch arm64
+          ln -s glslang bin/glslangValidator
+          bin/glslangValidator --version | grep -E '^Glslang Version: [0-9]+:16\.7\.0$'
+          printf '%s\n' '#version 450' 'layout(local_size_x=1) in;' 'void main() {}' > tmp/probe.comp
+          bin/glslangValidator -V tmp/probe.comp -o tmp/probe.spv
+          test -s tmp/probe.spv
+          echo "$BASE/bin" >> "$GITHUB_PATH"
+      - name: Fetch pinned public sources and verify the four board inputs
+        run: |
+          set -euo pipefail
+          cd "$BASE"
+          fetch() {
+            local path="$1" repo="$2" rev="$3"
+            shift 3
+            git init -q "$path"
+            git -C "$path" remote add origin "https://github.com/$repo.git"
+            git -C "$path" fetch -q --no-tags --depth=1 --filter=blob:none origin "$rev"
+            test "$(git -C "$path" rev-parse FETCH_HEAD)" = "$rev"
+            if [ "$#" -gt 0 ]; then
+              git -C "$path" checkout -q FETCH_HEAD -- "$@"
+            else
+              git -C "$path" checkout -q --detach FETCH_HEAD
+            fi
+            echo "Verified $path $rev"
+          }
+          fetch device PiPiGaui/UniXNU-baldur 1e6e12ea9a7d23b1be211c584243c379f7227b6f scripts patches/native-metal hal package/BaldurAudio
+          fetch core PiPiGaui/UniXNU-baldur d009b898096ba16487e6e3c936bbdefde40a178a scripts patches/mesa
+          for driver in NativeMetal Adreno740 GopFramebuffer; do
+            rev=$(git -C core rev-parse "FETCH_HEAD:drivers/$driver")
+            fetch "core/drivers/$driver" "UniXNU/$driver" "$rev"
+          done
+          test "$(git -C core/drivers/NativeMetal rev-parse HEAD)" = 7b8620cbd28a257d87d67d1ce3298dd4ad7f8911
+          python3 - <<'PY'
+          from pathlib import Path
+          import runpy, subprocess
+          builder = runpy.run_path('device/scripts/build-baldur-native-metal.py')
+          source = 'https://raw.githubusercontent.com/ly666hhh/Mac27-for-OPPOpad5pro/a957a9043d022c2d741e245d2c3c7dc59fbcf851/patches/native-metal/'
+          for name, digest in builder['PATCHES'].items():
+              path = Path('patches') / name
+              subprocess.run(['curl', '-fsSL', '--retry', '3', source + name, '-o', path], check=True)
+              builder['checked'](path, digest)
+              print('Verified', name)
+          PY
+      - name: Prepare Rust, LLVM tools and Mesa compiler sources
+        run: |
+          set -euo pipefail
+          cd "$BASE"
+          rustup toolchain install "$UNIXNU_RUST_TOOLCHAIN" --profile minimal --component rust-src --component llvm-tools-preview --no-self-update
+          export RUSTUP_TOOLCHAIN="$UNIXNU_RUST_TOOLCHAIN"
+          echo "RUSTUP_TOOLCHAIN=$RUSTUP_TOOLCHAIN" >> "$GITHUB_ENV"
+          rustc --version
+          cargo --version
+          for objcopy in /opt/homebrew/opt/llvm@20/bin/llvm-objcopy /opt/homebrew/opt/llvm/bin/llvm-objcopy "$(rustc --print sysroot)"/lib/rustlib/*/bin/llvm-objcopy; do
+            if [ -x "$objcopy" ]; then ln -s "$objcopy" bin/llvm-objcopy; break; fi
+          done
+          bin/llvm-objcopy --version
+          python3 -m venv core/.cache/mesa-venv
+          venv="$BASE/core/.cache/mesa-venv/bin"
+          "$venv/python" -m pip install -q -r core/scripts/requirements-adreno-compiler.txt
+          if [ -x /opt/homebrew/opt/bison/bin/bison ]; then
+            ln -s /opt/homebrew/opt/bison/bin/bison bin/bison
+          else
+            echo 'bison-bin==3.8.2.0 --hash=sha256:aabcd8de42b8a37308af8841fc1ea3a764fb85e61e17b62254f57cab8f529fbe' > bison.txt
+            "$venv/python" -m pip install -q --no-deps --only-binary=:all: --require-hashes -r bison.txt
+          fi
+          command -v ninja >/dev/null || "$venv/python" -m pip install -q ninja==1.13.0
+          echo "$venv" >> "$GITHUB_PATH"
+          export PATH="$BASE/bin:$venv:$PATH"
+          bison --version
+          ninja --version
+          python3 - <<'PY'
+          import json, subprocess
+          from pathlib import Path
+          pins = json.loads(Path('core/scripts/data/adreno-compiler-inputs.json').read_text())
+          mesa = pins['mesa']
+          tree = Path('core/.cache/mesa-work')
+          subprocess.run(['git', 'init', '-q', tree], check=True)
+          git = ['git', '-C', tree]
+          for url in (mesa['mirror'], mesa['repository']):
+              if subprocess.run(git + ['fetch', '-q', '--depth=1', '--no-tags', url, mesa['commit']]).returncode == 0:
+                  break
+          else:
+              raise SystemExit('Cannot fetch the pinned Mesa commit')
+          subprocess.run(git + ['checkout', '-q', '--detach', 'FETCH_HEAD'], check=True)
+          for ref, expected in [('HEAD', mesa['commit']), ('HEAD^{tree}', mesa['tree'])]:
+              if subprocess.check_output(git + ['rev-parse', ref], text=True).strip() != expected:
+                  raise SystemExit('Unexpected Mesa ' + ref)
+          for patch in pins['patches']:
+              subprocess.run(git + ['apply', Path('core', patch).resolve()], check=True)
+          PY
+      - name: Run A8XX PM4 tests and build the signed arm64e plugin and probes
+        run: |
+          set -euo pipefail
+          cd "$BASE"
+          test "$(command -v glslangValidator)" = "$BASE/bin/glslangValidator"
+          export NATIVE_METAL_DIR="$BASE/result/NativeMetal"
+          python3 -u device/scripts/build-baldur-native-metal.py --tree core \
+            --native core/drivers/NativeMetal --patch-dir patches --out result
+      - name: Verify the signatures, architecture and packaged executable
+        run: |
+          set -euo pipefail
+          cd "$BASE"
+          bundle=result/NativeAdrenoMetal.bundle
+          codesign --verify --strict "$bundle"
+          for file in "$bundle/Contents/MacOS/NativeAdrenoMetal" result/baldur-native-probe result/rotate-ab; do
+            xcrun lipo "$file" -verify_arch arm64e
+            codesign --verify --strict "$file"
+            codesign --display --verbose=4 "$file" 2>&1 | grep -Fx 'Page size=4096'
+          done
+          python3 - <<'PY'
+          import hashlib, json, runpy, struct, zlib
+          from pathlib import Path
+          check = runpy.run_path('device/scripts/build-baldur-native-metal.py')
+          root = Path('result')
+          info = json.loads((root / 'bundle-receipt.json').read_text())
+          pins = json.loads(Path('core/scripts/data/adreno-compiler-inputs.json').read_text())
+          if (info['driver_rev'] != check['NATIVE'] or info['target'] != 'macos27'
+                  or info['mesa_compiler_commit'] != pins['mesa']['commit'] or info['page_size'] != 4096
+                  or info['build_mode'] != 'release' or info['turnip_runtime'] or info['m2v_runtime']):
+              raise SystemExit('Unexpected plugin build')
+          files = check['addon'](root / 'gpu-only.addon')
+          name = 'NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal'
+          record = files['GPUBundles/' + name]
+          n, mode, size, packed = struct.unpack_from('<IIQQ', record)
+          start = 24 + ((n + 7) & ~7)
+          data = zlib.decompress(record[start:start + packed])
+          if (not mode & 0o111 or data != (root / name).read_bytes()
+                  or hashlib.sha256(data).hexdigest() != info['signed_executable_sha256']):
+              raise SystemExit('GPU addon does not contain the signed executable')
+          print('PASS arm64e, 4096-byte code signing, A840 plugin and two probes')
+          print('PASS GPU addon readback', len(files), 'entries', info['signed_executable_sha256'])
+          PY
+          test -s result/gpu-only.addon
+          mkdir -p export
+          cp result/{gpu-only.addon,bundle-receipt.json,baldur-native-probe,rotate-ab} export/
+          (cd export && shasum -a 256 ./*)
+      - name: Export signed A840 plugin, receipt and probes
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: a840-native
+          path: |
+            ${{ env.BASE }}/export/gpu-only.addon
+            ${{ env.BASE }}/export/bundle-receipt.json
+            ${{ env.BASE }}/export/baldur-native-probe
+            ${{ env.BASE }}/export/rotate-ab
+          if-no-files-found: error
+          retention-days: 1
+      - name: Build the public portion of the macOS 27 runtime
+        run: |
+          set -euo pipefail
+          cd "$BASE"
+          export UNIXNU_PAGE_SIZE=4096
+          python3 - <<'PY'
+          from pathlib import Path
+          import json, runpy, subprocess, sys
+          rt = runpy.run_path('core/scripts/build-boot-runtime.py')
+          work = Path('components').resolve()
+          work.mkdir()
+          def execute(*args):
+              subprocess.run([sys.executable, *args], check=True)
+          base = rt['build_boot_shims'](work, Path('export/gpu-only.addon').resolve(), pagesize=4096)
+          execute('device/scripts/build-baldur-audio-hal.py', work/'audio', 'arm64e-apple-macos27.0')
+          execute('core/scripts/absent-service/build.py', work/'absent', 'macos27', '--pagesize', '4096')
+          execute('core/scripts/power-bridge/build.py', work/'power', 'macos27', '--pagesize', '4096')
+          addon = Path('macos-public.addon')
+          execute('core/scripts/addon-add-dir.py', base, addon,
+                  'Library/Audio/Plug-Ins/HAL/BaldurAudio.driver', work/'audio/BaldurAudio.driver',
+                  'bin', work/'absent/bin', 'bin', work/'power/bin',
+                  'Library/LaunchDaemons', work/'power/daemons')
+          hashes = rt['addon_hashes'](addon, work/'readback')
+          if len(hashes) != 5:
+              raise SystemExit('Expected five signed public executables')
+          Path('macos-public.json').write_text(json.dumps(dict(cdhashes=hashes), indent=2)+'\n')
+          PY
+          tree=components/readback
+          audio="$tree/Library/Audio/Plug-Ins/HAL/BaldurAudio.driver"
+          codesign --verify --strict "$audio"
+          for file in "$tree"/{bootshim/apfs_boot_util,bin/unixnu-absentd,bin/unixnu-power-bridge} "$audio/Contents/MacOS/BaldurAudio"; do
+            xcrun lipo "$file" -verify_arch arm64e
+            codesign --display --verbose=4 "$file" 2>&1 | grep -Fx 'Page size=4096'
+          done
+          shasum -a 256 macos-public.{addon,json}
+      - name: Export public macOS components
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-public
+          path: |
+            ${{ env.BASE }}/macos-public.addon
+            ${{ env.BASE }}/macos-public.json
+          if-no-files-found: error
+          retention-days: 1
+      - name: Build the public Wi-Fi service against locked dependencies
+        run: |
+          set -euo pipefail
+          cd "$BASE"
+          export UNIXNU_PAGE_SIZE=4096
+          git init -q radio
+          git -C radio fetch -q --no-tags --depth=1 https://github.com/UniXNU/Ath12kWifi.git 61c3fac122ccfdc54c4adc70eae93c545918928c
+          git -C radio checkout -q --detach FETCH_HEAD
+          test "$(git -C radio rev-parse HEAD)" = 61c3fac122ccfdc54c4adc70eae93c545918928c
+          python3 - <<'PY'
+          from pathlib import Path
+          import json, runpy, subprocess
+          lock = json.loads(Path('radio/tools/source-lock.json').read_text())
+          for name, repo in [('linux','gregkh/linux'), ('freebsd','freebsd/freebsd-src')]:
+              info = lock[name]
+              directory = Path('radio/deps') / name
+              subprocess.run(['git', 'init', '-q', directory], check=True)
+              def git(*args):
+                  subprocess.run(['git','-C',directory,*args], check=True)
+              git('remote','add','origin','https://github.com/'+repo+'.git')
+              git('sparse-checkout','set','--no-cone',*info['paths'])
+              git('fetch','-q','--no-tags','--filter=blob:none','--depth=1','origin',info['commit'])
+              git('checkout','-q','--detach','FETCH_HEAD')
+          src = lock['supplicant']
+          subprocess.run(['curl','--proto','=https','-fsSL','--retry','3',src['url'],'-o',Path('radio/deps')/src['archive']], check=True)
+          runpy.run_path('radio/tools/fetch-sources.py')['resolve_archive'](src, False)
+          PY
+          python3 radio/tools/fetch-sources.py --check
+          python3 device/scripts/build-baldur-wifi-userspace.py wifi macos27 --component radio
+          xcrun lipo wifi/bin/unixnu-wpa_supplicant -verify_arch arm64e
+          codesign --display --verbose=4 wifi/bin/unixnu-wpa_supplicant 2>&1 | grep -Fx 'Page size=4096'
+          python3 core/scripts/addon-add-dir.py macos-public.addon macos-wifi.addon \
+            bin wifi/bin etc/wifi wifi/etc/wifi Library/LaunchDaemons wifi/daemons
+          python3 - <<'PY'
+          import json, runpy
+          from pathlib import Path
+          hashes = runpy.run_path('core/scripts/build-boot-runtime.py')['addon_hashes'](Path('macos-wifi.addon'), Path('wifi-readback'))
+          if len(hashes) != 6:
+              raise SystemExit('Expected six signed executables')
+          Path('macos-wifi.json').write_text(json.dumps(dict(cdhashes=hashes), indent=2)+'\n')
+          PY
+          shasum -a 256 macos-wifi.{addon,json}
+      - name: Export public macOS components with Wi-Fi
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-wifi
+          path: |
+            ${{ env.BASE }}/macos-wifi.addon
+            ${{ env.BASE }}/macos-wifi.json
+          if-no-files-found: error
+          retention-days: 1
