@@ -1,0 +1,50 @@
+name: Y700 macOS 27.3 NativeMetal preflight
+"on":
+  workflow_dispatch:
+permissions: {}
+jobs:
+  inspect:
+    if: github.event.repository.private == false
+    runs-on: macos-26
+    timeout-minutes: 10
+    env:
+      BALDUR_VM16K: "1"
+      UNIXNU_GPU_BACKEND: native
+      GIT_TERMINAL_PROMPT: "0"
+    steps:
+      - name: Inspect Apple toolchain and storage
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          sw_vers
+          df -h "$GITHUB_WORKSPACE"
+          for tool in hdiutil ditto codesign xcrun xcodebuild python3 git; do
+            command -v "$tool"
+          done
+          xcodebuild -version
+          xcrun --sdk macosx --show-sdk-version
+          xcrun --sdk iphoneos --show-sdk-version
+          python3 -c 'import tomllib'
+          printf 'int test(void) { return 0; }\n' | xcrun --sdk macosx clang -target arm64e-apple-macos27.0 -x c -c - -o "$RUNNER_TEMP/probe.o"
+          xcrun lipo -verify_arch arm64e "$RUNNER_TEMP/probe.o"
+      - name: Verify public commits and board configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+          fetch_commit() {
+            git init -q "$1"
+            git -C "$1" remote add origin "https://github.com/$2.git"
+            git -C "$1" fetch --quiet --depth=1 --no-tags --filter=blob:none origin "$3"
+            test "$(git -C "$1" rev-parse FETCH_HEAD)" = "$3"
+            echo "Verified $1 $3"
+          }
+          fetch_commit device PiPiGaui/UniXNU-baldur 1e6e12ea9a7d23b1be211c584243c379f7227b6f
+          fetch_commit core PiPiGaui/UniXNU-baldur d009b898096ba16487e6e3c936bbdefde40a178a
+          fetch_commit uefi Project-Silicium/Mu-Silicium 08e225dcf92bf954fae48ac6eda3d2d572191d12
+          metal=$(git -C core rev-parse FETCH_HEAD:drivers/NativeMetal)
+          test "$metal" = 7b8620cbd28a257d87d67d1ce3298dd4ad7f8911
+          fetch_commit metal UniXNU/NativeMetal "$metal"
+          git -C device show FETCH_HEAD:board.toml | python3 -c 'import sys,tomllib; args=tomllib.loads(sys.stdin.read())["os_overrides"]["macos-27.3-26C5035r"]["kernel"]["prelink"]["extra_args"]; sys.exit(0 if "--page-size=16384" in args else 1)'
+          git -C device ls-tree --name-only FETCH_HEAD configs/baldur_macos_defconfig | grep -Fx configs/baldur_macos_defconfig
+          echo 'Preflight only. No installation or boot images generated.' >> "$GITHUB_STEP_SUMMARY"
